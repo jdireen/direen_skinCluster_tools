@@ -18,12 +18,19 @@ Standalone skinCluster tools for Autodesk Maya. Provides a comprehensive set of 
 
 ### SlideVertexWeightsTool
 
-An interactive dragger-context tool for sliding vertex skin weights between influences. Select vertices, activate the tool, then drag left/right to redistribute weight toward or away from the nearest joint influence to the cursor.
+An interactive viewport tool for sliding vertex skin weights toward one influence. Select vertices, activate the tool, press near an influence, then drag right to add weight to it or back left to take it off again. If several influences are about as near, a dialog asks which one to use; choose, then press again to drag.
 
 - Supports soft selection for gradual falloff
-- **Ctrl + drag** for fine control (0.1x multiplier)
-- **Shift + drag** for coarse control (10x multiplier)
-- Full undo/redo support via a built-in lightweight MPxCommand
+- **Ctrl + drag** for fine control (0.1x speed)
+- **Shift + drag** for coarse control (10x speed)
+- Each drag is one undo step, via a built-in lightweight MPxCommand
+
+```python
+import direen_skinCluster_tools
+
+# per_pixel is how much weight one pixel of dragging moves
+direen_skinCluster_tools.SlideVertexWeightsTool(per_pixel=0.01).activate()
+```
 
 ### SkinningMarkingMenu
 

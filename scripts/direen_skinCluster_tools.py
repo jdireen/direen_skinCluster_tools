@@ -42,7 +42,7 @@ from __future__ import annotations
         - get_skin_weights_from_selected_components
 
     Classes:
-        - DraggerContext
+        - ViewportDragTool (with Gesture, DragValue and view_ray)
         - SlideVertexWeightsTool
         - MarkingMenuBase
         - SkinningMarkingMenu
@@ -57,21 +57,24 @@ from __future__ import annotations
 # -------------------------------------------------------------------------- IMPORTS --#
 # Built-in
 import contextlib
+import html
 import json
 import logging
 import os
 import re
 import sys
 import time
+import traceback
 import types
 from collections import defaultdict
+from dataclasses import dataclass, replace
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
 
 # Third Party (Maya standard only)
-import maya.OpenMaya as _om1
-import maya.OpenMayaUI as _omui
+import maya.api.OpenMaya as om
+import maya.api.OpenMayaUI as omui
 from maya import cmds, mel
 from maya.api import OpenMaya as OpenMaya2
 from maya.api import OpenMayaAnim as OpenMayaAnim2
@@ -81,6 +84,15 @@ from maya.api import OpenMayaAnim as OpenMayaAnim2
 log = logging.getLogger(__name__)
 
 GEOMETRY_TYPES = frozenset({"mesh", "lattice", "subdiv", "nurbsSurface", "nurbsCurve"})
+
+# Settings of the viewport drag tool below.
+_BUTTONS = {1: "left", 2: "middle"}  # The right button is left to Maya.
+_SHIFT, _CTRL, _ALT = 1, 4, 8  # Bits of cmds.getModifiers().
+_PROMPT_POSITION = "topCenter"
+_NEUTRAL_TOOL = "selectSuperContext"
+
+# Holding each tool here keeps it alive for as long as Maya can call it.
+_tools = {}  # type: Dict[str, ViewportDragTool]
 
 # This file doubles as a Maya plugin so it can register a lightweight undoable
 # MPxCommand.  The command is auto-loaded on first call to ``_undo_commit``.
@@ -1740,353 +1752,556 @@ def set_all_skin_clusters_normalize_weight_mode(mode: int) -> None:
         cmds.setAttr(f"{sc}.normalizeWeights", mode)
 
 
+def _ensure_symmetry_disabled(tool_name: str) -> None:
+    """Prompt to disable selection symmetry, which breaks rich-selection tools.
+
+    Args:
+        tool_name (str): Tool name used in the dialog and error message.
+
+    Raises:
+        RuntimeError: If symmetry is enabled and the user declines to disable it.
+    """
+    if not cmds.symmetricModelling(query=True, symmetry=True):
+        return
+
+    choice = cmds.confirmDialog(
+        title="Selection Symmetry Warning",
+        message=(
+            f"The {tool_name} Won't work when Selection symmetry is enabled."
+            "\n\nWould you like to turn off selection symmetry?"
+        ),
+        button=["Turn Off Symmetry", "Cancel"],
+        defaultButton="Turn Off Symmetry",
+        cancelButton="Cancel",
+        dismissString="Cancel",
+    )
+
+    if choice == "Turn Off Symmetry":
+        cmds.symmetricModelling(symmetry=False)
+        cmds.inViewMessage(
+            amg="Selection symmetry has been <hl>disabled</hl>.",
+            pos="topCenter",
+            fade=True,
+        )
+    else:
+        raise RuntimeError(f"{tool_name} cancelled due to active selection symmetry")
+
+
+def _get_world_position(value: Any) -> OpenMaya2.MVector:
+    """World position in centimeters of a node, or of numbers in the scene's unit."""
+    if isinstance(value, str):
+        value = cmds.xform(value, q=True, ws=True, rp=True)
+    return OpenMaya2.MVector([OpenMaya2.MDistance.uiToInternal(x) for x in value])
+
+
+def _slide_weights(
+    weights: OpenMaya2.MDoubleArray,
+    num_influences: int,
+    target: int,
+    amount: float,
+    falloff: list[float],
+) -> OpenMaya2.MDoubleArray:
+    """Moves a share of every vertex's weights to one influence.
+
+    Args:
+        weights (MDoubleArray): Weights by vertex, then by influence.
+        num_influences (int): Number of influences.
+        target (int): Index of the influence that receives the weight.
+        amount (float): Share to move: 0 for none, 1 for all.
+        falloff (list): Multiplier on the amount for each vertex, or empty for none.
+
+    Returns:
+        MDoubleArray: The new weights.
+    """
+    result = OpenMaya2.MDoubleArray(weights)
+    for i, weight in enumerate(weights):
+        vertex, influence = divmod(i, num_influences)
+        if weight or influence == target:
+            share = amount * falloff[vertex] if falloff else amount
+            goal = 1.0 if influence == target else 0.0
+            result[i] = weight + (goal - weight) * share
+    return result
+
+
 # -------------------------------------------------------------------------------------#
 # -------------------------------------------------------------------------- CLASSES --#
 
 
-class DraggerContext:
-    """Base class for interactive dragger-context tools in Maya.
+# The part down to _modifier_names is a general base for press-drag-release tools.
 
-    Wraps ``cmds.draggerContext`` and provides press/drag/release hooks with
-    automatic undo-chunk management.
+@dataclass(frozen=True)
+class Gesture:
+    """Read-only snapshot of a drag at one event.
+
+    Attributes:
+        start: Pixel where the button went down, as (x, y).
+        current: Pixel where the pointer is now, as (x, y).
+        button: ``"left"`` or ``"middle"``.
+        modifiers: The keys held at this event: any of ``"shift"`` and
+            ``"ctrl"``.
     """
 
-    CTX_NAME = "myDraggerCtx"
+    start: Tuple[int, int]
+    current: Tuple[int, int]
+    button: str
+    modifiers: FrozenSet[str]
 
-    def __init__(
-        self,
-        name: str = "myDraggerCTX",
-        title: str = "Dragger",
-        default_value: float = 0,
-        min_value: float | None = None,
-        max_value: float | None = None,
-        multiplier: float = 0.01,
-        cursor: str = "crossHair",
-        space: str = "screen",
-    ):
-        self.button: int | None = None
-        self.modifier: str | None = None
-
-        self.multiplier = multiplier
-        self.default_value = default_value
-        self.min_value = min_value
-        self.max_value = max_value
-        self.space = space
-
-        self.x: float = 0.0
-        self.y: float = 0.0
-        self.anchor_point: tuple[float, float, float] = (0.0, 0.0, 0.0)
-
-        self.CTX_NAME = name
-
-        if cmds.draggerContext(self.CTX_NAME, exists=True):
-            cmds.deleteUI(self.CTX_NAME)
-
-        self.CTX_NAME = cmds.draggerContext(
-            self.CTX_NAME,
-            pressCommand=self._on_press,
-            dragCommand=self._on_drag,
-            releaseCommand=self._on_release,
-            cursor=cursor,
-            drawString=title,
-            undoMode="all",
-            space=self.space,
-        )
-
-    def _on_press(self):
-        self.anchor_point = cmds.draggerContext(
-            self.CTX_NAME, query=True, anchorPoint=True
-        )
-        self.button = cmds.draggerContext(self.CTX_NAME, query=True, button=True)
-        self.modifier = cmds.draggerContext(self.CTX_NAME, query=True, modifier=True)
-        cmds.undoInfo(openChunk=True)
-        self.on_press()
-
-    def on_press(self):
-        pass
-
-    def _on_drag(self):
-        drag_point = cmds.draggerContext(self.CTX_NAME, query=True, dragPoint=True)
-
-        self.x = (
-            (drag_point[0] - self.anchor_point[0]) * self.multiplier
-        ) + self.default_value
-        self.y = (
-            (drag_point[1] - self.anchor_point[1]) * self.multiplier
-        ) + self.default_value
-
-        if self.min_value is not None and self.x < self.min_value:
-            self.x = self.min_value
-        if self.max_value is not None and self.x > self.max_value:
-            self.x = self.max_value
-        if self.min_value is not None and self.y < self.min_value:
-            self.y = self.min_value
-        if self.max_value is not None and self.y > self.max_value:
-            self.y = self.max_value
-
-        self.on_drag()
-        cmds.refresh()
-
-    def on_drag(self):
-        pass
-
-    def _on_release(self):
-        self.on_release()
-        cmds.undoInfo(closeChunk=True)
-
-    def on_release(self):
-        pass
-
-    def draw_string(self, message: str) -> None:
-        """Display *message* at the pointer position in the viewport."""
-        cmds.draggerContext(self.CTX_NAME, edit=True, drawString=message)
-
-    def set_tool(self) -> None:
-        """Activate this dragger context as the current Maya tool."""
-        cmds.setToolTo(self.CTX_NAME)
+    @property
+    def offset(self) -> Tuple[int, int]:
+        """Pixels from ``start`` to ``current``, as (x, y)."""
+        return self.current[0] - self.start[0], self.current[1] - self.start[1]
 
 
-class SlideVertexWeightsTool(DraggerContext):
-    """Interactive tool for sliding vertex weights between influences.
+@dataclass(frozen=True)
+class DragValue:
+    """Turns a pixel distance into a number.
 
-    Drag left/right to slide weights toward/away from the closest joint
-    influence to the cursor.  Supports soft selection for gradual falloff.
-
-    - **Ctrl** drag for fine control (0.1x)
-    - **Shift** drag for coarse control (10x)
-
-    Args:
-        nodes: Vertex components to operate on.  ``None`` uses the selection.
-        mapped_joints: ``{joint_name: [x, y, z]}`` world positions.
-            Auto-calculated if ``None``.
-        increment: Base multiplier for weight changes per drag pixel.
-        near_inf_threshold: Distance threshold for detecting ambiguous
-            (multiple nearby) influences.
+    Attributes:
+        per_pixel: Change in the number for each pixel. Can be negative.
+        initial: The number at zero pixels.
+        minimum: Lowest number to return, or None for no limit.
+        maximum: Highest number to return, or None for no limit.
 
     Raises:
-        AssertionError: If no vertices are selected or no skinCluster found.
-        ValueError: If multiple skinClusters exist on the object.
+        ValueError: ``minimum`` is greater than ``maximum``.
+    """
+
+    per_pixel: float
+    initial: float = 0.0
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("minimum {} is greater than maximum {}".format(self.minimum, self.maximum))
+
+    def at(self, pixels: float) -> float:
+        """Returns the number for a pixel distance, held within the limits."""
+        number = self.initial + self.per_pixel * pixels
+        if self.minimum is not None:
+            number = max(number, self.minimum)
+        if self.maximum is not None:
+            number = min(number, self.maximum)
+        return number
+
+
+def view_ray(x: float, y: float) -> Tuple[om.MPoint, om.MPoint]:
+    """Finds the world-space line under a pixel in the active view.
+
+    Args:
+        x: Horizontal pixel, as in ``Gesture.current``.
+        y: Vertical pixel, likewise.
+
+    Returns:
+        The points where the line meets the near and far clipping planes, in
+        centimeters.
+    """
+    near, far = om.MPoint(), om.MPoint()
+    omui.M3dView.active3dView().viewToWorld(int(round(x)), int(round(y)), near, far)
+    return near, far
+
+
+class ViewportDragTool:
+    """Base class for a press, drag and release tool.
+
+    A gesture runs from a button going down to it coming up. Every
+    ``gesture_started`` is followed by exactly one ``gesture_ended``, and all
+    that the handlers do in between is one undo step. An exception in a handler
+    is reported and ends the gesture.
+
+    Creating a tool under a name already in use replaces the earlier tool. If
+    the earlier one was in use, the user is returned to the select tool first,
+    so it can finish and clean up.
+    """
+
+    def __init__(self, tool_name: str, prompt: str = "", cursor: str = "crossHair") -> None:
+        """Registers the tool with Maya, without making it current.
+
+        Args:
+            tool_name: Maya's name for the tool.
+            prompt: Text to show in the viewport while the tool is current.
+            cursor: A cursor name that ``cmds.draggerContext`` accepts.
+        """
+        self._name = tool_name
+        self._prompt = prompt
+        self._current = False
+        self._gesture = None  # type: Optional[Gesture]
+
+        settings = {
+            "initialize": self._on_enter,
+            "finalize": self._on_exit,
+            "pressCommand": self._on_press,
+            "dragCommand": self._on_drag,
+            "releaseCommand": self._on_release,
+            "cursor": cursor,
+            "space": "screen",
+            "undoMode": "step",
+        }  # type: Dict[str, Any]
+        if cmds.draggerContext(tool_name, exists=True):
+            # Leaving through Maya also reaches a tool made by another copy of
+            # this file, which would not be in _tools.
+            if cmds.currentCtx() == tool_name:
+                cmds.setToolTo(_NEUTRAL_TOOL)
+            earlier = _tools.get(tool_name)
+            if earlier is not None:
+                earlier._on_exit()  # Does nothing if Maya already called it.
+            cmds.draggerContext(tool_name, edit=True, **settings)
+        else:
+            cmds.draggerContext(tool_name, **settings)
+        _tools[tool_name] = self
+
+    def activate(self) -> None:
+        """Makes this the current Maya tool.
+
+        Raises:
+            RuntimeError: A newer tool has taken this tool's name.
+        """
+        if _tools.get(self._name) is not self:
+            raise RuntimeError("Tool {!r} has been replaced by a newer one".format(self._name))
+        cmds.setToolTo(self._name)
+
+    def set_prompt(self, text: str) -> None:
+        """Changes the text Maya shows for the tool.
+
+        Args:
+            text: Plain text. An empty string shows nothing.
+        """
+        self._prompt = text
+        if self._current:
+            self._show_prompt()
+
+    # Handlers for subclasses to override.
+
+    def gesture_started(self, gesture: Gesture) -> None:
+        """Called when a button goes down."""
+
+    def gesture_moved(self, gesture: Gesture) -> None:
+        """Called when the pointer moves with the button down."""
+
+    def gesture_ended(self, gesture: Gesture, completed: bool) -> None:
+        """Called when the gesture is over.
+
+        Args:
+            gesture: The gesture as it was last seen.
+            completed: False if it was interrupted, by an exception or by the
+                user leaving the tool.
+        """
+
+    def tool_exited(self) -> None:
+        """Called when the user leaves the tool. Restore scene settings here."""
+
+    # Callbacks from Maya.
+
+    def _on_enter(self) -> None:
+        self._current = True
+        if self._prompt:
+            self._show_prompt()
+
+    def _on_exit(self) -> None:
+        self._finish(completed=False)
+        if not self._current:
+            return
+        self._current = False
+        if self._prompt:
+            cmds.inViewMessage(clear=_PROMPT_POSITION)
+        self._run(self.tool_exited)
+
+    def _on_press(self) -> None:
+        self._finish(completed=False)  # In case Maya never sent the last release.
+        button = _BUTTONS.get(cmds.draggerContext(self._name, query=True, button=True))
+        held = cmds.getModifiers()
+        if button is None or held & _ALT:
+            return
+        start = self._pointer("anchorPoint")
+        cmds.undoInfo(openChunk=True, chunkName=self._name)
+        self._gesture = Gesture(start, start, button, _modifier_names(held))
+        if not self._run(self.gesture_started, self._gesture):
+            self._finish(completed=False)
+
+    def _on_drag(self) -> None:
+        if self._gesture is None:
+            return
+        pointer = self._pointer("dragPoint")
+        if pointer == self._gesture.current:
+            return
+        self._gesture = replace(self._gesture, current=pointer, modifiers=_modifier_names(cmds.getModifiers()))
+        if self._run(self.gesture_moved, self._gesture):
+            cmds.refresh(currentView=True)
+        else:
+            self._finish(completed=False)
+
+    def _on_release(self) -> None:
+        self._finish(completed=True)
+
+    # Shared steps.
+
+    def _finish(self, completed: bool) -> None:
+        """Ends the gesture in progress, if there is one."""
+        if self._gesture is None:
+            return
+        # Cleared first, so that a handler that changes tools can't end it twice.
+        gesture, self._gesture = self._gesture, None
+        try:
+            gesture = replace(gesture, modifiers=_modifier_names(cmds.getModifiers()))
+            self._run(self.gesture_ended, gesture, completed)
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+    def _run(self, handler: Callable[..., None], *args: Any) -> bool:
+        """Calls a handler, reporting any exception.
+
+        Returns:
+            Whether the handler ran without an exception.
+        """
+        try:
+            handler(*args)
+        except Exception as error:
+            traceback.print_exc()
+            om.MGlobal.displayError(
+                "{}: {} failed: {} (details in the Script Editor)".format(self._name, handler.__name__, error)
+            )
+            return False
+        return True
+
+    def _pointer(self, flag: str) -> Tuple[int, int]:
+        """Reads a pixel position from one of the context's point flags."""
+        point = cmds.draggerContext(self._name, query=True, **{flag: True})
+        return int(round(point[0])), int(round(point[1]))
+
+    def _show_prompt(self) -> None:
+        """Shows the prompt in the active viewport, replacing the last one."""
+        cmds.inViewMessage(clear=_PROMPT_POSITION)
+        if self._prompt:
+            # inViewMessage reads its text as HTML.
+            cmds.inViewMessage(statusMessage=html.escape(self._prompt), position=_PROMPT_POSITION, fade=False)
+
+
+def _modifier_names(held: int) -> FrozenSet[str]:
+    """Names the keys in a ``cmds.getModifiers()`` value."""
+    return frozenset(name for name, bit in (("shift", _SHIFT), ("ctrl", _CTRL)) if held & bit)
+
+
+class SlideVertexWeightsTool(ViewportDragTool):
+    """
+    Interactive tool for sliding vertex weights between influences in Maya skinClusters.
+
+    The first press picks the influence nearest the cursor. If several are about as near,
+    a dialog asks which one to use, and the next press starts sliding. Dragging right
+    slides the selected vertices' weights toward that influence. When the drag ends, the
+    tool hands back to the select tool.
+
+    Features:
+    - Precision control: hold Ctrl for 0.1x or Shift for 10x, at any time in the drag
+    - Soft selection support for gradual weight falloff
+    - One undo step per drag
+
+    Usage:
+    1. Select vertices on a skinned mesh
+    2. Create and activate the tool: SlideVertexWeightsTool().activate()
+    3. Press near an influence and drag
+
+    Args:
+        nodes (list, optional): Vertex components to operate on. If None, uses current selection.
+        mapped_joints (dict, optional): Joint name to world position mapping, in the scene's
+            linear unit. Read from the influences if None.
+        near_inf_threshold (float): How close in angle influences have to be for the dialog to
+            ask, as a difference in cosine. Default 0.0005.
+        per_pixel (float): Share of the weight to slide for each pixel dragged. Default 0.01.
+
+    Raises:
+        AssertionError: If no vertices are selected or no skinCluster is found.
+        ValueError: If multiple skinClusters are found on the selected object.
         RuntimeError: If user cancels due to active selection symmetry.
 
-    Example::
+    Example:
+        SlideVertexWeightsTool().activate()
 
-        tool = SlideVertexWeightsTool()
-        tool.set_tool()
+        # Slower
+        SlideVertexWeightsTool(per_pixel=0.005).activate()
     """
 
     def __init__(
         self,
         nodes: list[str] | None = None,
-        mapped_joints: dict[str, list[float]] | None = None,
-        increment: float = 0.01,
+        mapped_joints: dict[str, Any] | None = None,
         near_inf_threshold: float = 0.0005,
-        **kwargs: Any,
+        per_pixel: float = 0.01,
     ):
-        super().__init__(name="SlideVertexWeightsToolCTX", **kwargs)
-
-        if cmds.symmetricModelling(query=True, symmetry=True):
-            choice = cmds.confirmDialog(
-                title="Selection Symmetry Warning",
-                message=(
-                    "The SlideVertexWeightsTool won't work when selection "
-                    "symmetry is enabled."
-                    "\n\nWould you like to turn off selection symmetry?"
-                ),
-                button=["Turn Off Symmetry", "Cancel"],
-                defaultButton="Turn Off Symmetry",
-                cancelButton="Cancel",
-                dismissString="Cancel",
-            )
-
-            if choice == "Turn Off Symmetry":
-                cmds.symmetricModelling(symmetry=False)
-                cmds.inViewMessage(
-                    amg="Selection symmetry has been <hl>disabled</hl>.",
-                    pos="topCenter",
-                    fade=True,
-                )
-            else:
-                raise RuntimeError(
-                    "SlideVertexWeightsTool cancelled due to active "
-                    "selection symmetry"
-                )
+        _ensure_symmetry_disabled("SlideVertexWeightsTool")
 
         nodes = _get_nodes(nodes)
-
         assert "[" in nodes[0], "must have vertices selected"
-
-        self.sel_verts = cmds.ls(nodes, flatten=True)
         sel_node = nodes[0].split(".")[0]
 
-        self.increment = increment
-        self.near_inf_threshold = near_inf_threshold
-        self.closest_joint: str | None = None
-        self.closest_value: float = 0.0
-        self.closest_joint_idx: int = 0
-        self.closest_joint_map: dict[float, str] = {}
-        self.slid = False
-
         sc = find_related_deformers(sel_node, "skinCluster")
-
         assert sc, f"No skinCluster found on selected object: {sel_node}"
         if len(sc) > 1:
             raise ValueError("More than one skinCluster found on selected")
 
+        self.near_inf_threshold = near_inf_threshold
+        self.per_pixel = per_pixel
+
         self.skin_cluster = sc[0]
-        self.skin_cluster_mobject = _get_mobject(sc[0])
-
-        self.original_normalize_weights = cmds.getAttr(
-            f"{self.skin_cluster}.normalizeWeights"
+        self.skin_cluster_m_object = _get_mobject(sc[0])
+        self.influence_names = get_skin_cluster_influences(
+            self.skin_cluster_m_object
         )
-        cmds.setAttr(f"{self.skin_cluster}.normalizeWeights", 0)
-
-        joints = get_skin_cluster_influences(self.skin_cluster_mobject)
-        self.influence_names = joints
-
         if not mapped_joints:
-            jnt_poses = [cmds.xform(x, q=True, ws=True, t=True) for x in joints]
-            mapped_joints = dict(zip(joints, jnt_poses))
+            mapped_joints = {name: name for name in self.influence_names}
+        self.mapped_joints = {
+            name: _get_world_position(position)
+            for name, position in mapped_joints.items()
+        }
 
-        self.mapped_joints = mapped_joints
+        # Captured up front, so that sliding never depends on the active selection.
+        weights, _, self.soft_selection_weights = (
+            get_skin_weights_from_selected_components(
+                self.skin_cluster_m_object
+            )
+        )
+        rich_selection = OpenMaya2.MGlobal.getRichSelection().getSelection()
+        self.shape_dag_path, self.components = rich_selection.getComponent(0)
 
-        self.starting_weights: OpenMaya2.MDoubleArray | None = None
-        self.number_of_influences: int = 0
-        self.number_of_weights: int = 0
-        self.influence_indices: OpenMaya2.MIntArray | None = None
-        self.significant_weights: list[bool] = []
-        self.soft_selection_weights: list[float] = []
+        self.target_influence = None  # Index of the influence that receives weight.
+        self.starting_weights = weights
+        self.slid_weights = None
+        self._restore_settings = None
 
-        self._get_starting_weights()
-        self.slid_weights = OpenMaya2.MDoubleArray(self.starting_weights)
+        super().__init__("SlideVertexWeightsToolCTX")
 
-    def on_press(self):
-        if self.closest_joint is not None:
+    # ------------------------------------ Gesture ------------------------------------#
+
+    def gesture_started(self, gesture: Gesture) -> None:
+        self.slid_weights = None
+        if self.target_influence is None:
+            self.target_influence = self._pick_influence(*gesture.current)
+            if self.target_influence is None:
+                return
+            name = self.influence_names[self.target_influence]
+            cmds.inViewMessage(
+                amg=f"Target Joint Set: <hl>{name}</hl>.", pos="topCenter", fade=True
+            )
+
+        self.starting_weights, _ = OpenMayaAnim2.MFnSkinCluster(
+            self.skin_cluster_m_object
+        ).getWeights(self.shape_dag_path, self.components)
+        self._set_speed(gesture.modifiers, amount=0.0, pixels=0)
+
+    def gesture_moved(self, gesture: Gesture) -> None:
+        if self.target_influence is None:
             return
+        if self._restore_settings is None:
+            self._change_settings()
 
-        cmds.scriptEditorInfo(suppressWarnings=True)
+        pixels = gesture.offset[0]
+        if gesture.modifiers != self._modifiers:
+            # Carry on from the current amount, so that a key never causes a jump.
+            self._set_speed(gesture.modifiers, self._amount, self._pixels)
+        self._pixels = pixels
+        self._amount = self._drag_value.at(pixels - self._speed_start)
+        self.slid_weights = _slide_weights(
+            self.starting_weights,
+            len(self.influence_names),
+            self.target_influence,
+            self._amount,
+            self.soft_selection_weights,
+        )
+        self._write_weights(self.slid_weights)
 
-        vp_x, vp_y, _ = self.anchor_point
+    def gesture_ended(self, gesture: Gesture, completed: bool) -> None:
+        if self._restore_settings is None:
+            return  # Nothing was dragged.
+        try:
+            if self.slid_weights is not None:
+                self._commit_undo()
+        finally:
+            restore, self._restore_settings = self._restore_settings, None
+            restore()
+        if completed:
+            cmds.SelectTool()
 
-        pos = _om1.MPoint()
-        ray = _om1.MVector()
-        _omui.M3dView().active3dView().viewToWorld(int(vp_x), int(vp_y), pos, ray)
-        ray.normalize()
+    def tool_exited(self) -> None:
+        self.target_influence = None
 
-        last_result = 0.0
-        for jnt, point in self.mapped_joints.items():
-            test_vector = _om1.MPoint(*point) - pos
-            test_vector.normalize()
+    # ------------------------------------ Helpers ------------------------------------#
 
-            result = test_vector * ray
+    def _pick_influence(self, x: int, y: int) -> int | None:
+        """Finds the influence nearest a pixel, asking the user if several are close.
 
-            if result > last_result:
-                last_result = result
-                self.closest_joint = jnt
-                self.closest_value = result
-                self.closest_joint_idx = self.influence_names.index(jnt)
+        Returns:
+            int or None: The influence's index, or None if there is none in front of the
+                camera or the user cancelled.
+        """
+        near, far = view_ray(x, y)
+        ray = (far - near).normal()
+        facing = {
+            name: (position - OpenMaya2.MVector(near)).normal() * ray
+            for name, position in self.mapped_joints.items()
+        }
+        closest = max(facing, key=facing.get)
+        if facing[closest] <= 0.0:
+            cmds.warning("No influence in front of the camera to slide weights to.")
+            return None
 
-            self.closest_joint_map[result] = jnt
-
-        close_joints_keys = [
-            x
-            for x in self.closest_joint_map
-            if self.closest_value - x < self.near_inf_threshold
+        candidates = [
+            name
+            for name, value in facing.items()
+            if facing[closest] - value < self.near_inf_threshold
         ]
-        if len(close_joints_keys) > 1:
-            close_joints = [self.closest_joint_map[x] for x in close_joints_keys]
-            choice = cmds.confirmDialog(
+        if len(candidates) > 1:
+            closest = cmds.confirmDialog(
                 title="Multiple Influences Near",
                 message="Choose Influence",
-                button=close_joints,
+                button=[*candidates, "Cancel"],
                 cancelButton="Cancel",
                 dismissString="Cancel",
             )
-            self.closest_joint = choice
+            if closest not in candidates:
+                return None
+        return self.influence_names.index(closest)
 
-        cmds.inViewMessage(
-            amg=f"Target Joint Set: <hl>{self.closest_joint}</hl>.",
-            pos="topCenter",
-            fade=True,
+    def _set_speed(self, modifiers: frozenset, amount: float, pixels: int) -> None:
+        """Starts measuring from a pixel offset, at the speed for the held keys."""
+        speed = 0.1 if "ctrl" in modifiers else 10.0 if "shift" in modifiers else 1.0
+        self._drag_value = DragValue(self.per_pixel * speed, amount, 0.0, 1.0)
+        self._speed_start = self._pixels = pixels
+        self._modifiers = modifiers
+        self._amount = amount
+
+    def _change_settings(self) -> None:
+        """Turns off weight normalizing and warnings until the gesture ends."""
+        plug = f"{self.skin_cluster}.normalizeWeights"
+        normalize = cmds.getAttr(plug)
+        suppressed = cmds.scriptEditorInfo(query=True, suppressWarnings=True)
+
+        def restore():
+            cmds.scriptEditorInfo(suppressWarnings=suppressed)
+            cmds.setAttr(plug, normalize)
+
+        self._restore_settings = restore
+        cmds.scriptEditorInfo(suppressWarnings=True)
+        cmds.setAttr(plug, 0)
+
+    def _commit_undo(self) -> None:
+        """Adds the whole slide to the undo queue as one step."""
+        before, after = self.starting_weights, self.slid_weights
+        try:
+            _undo_commit(
+                lambda: self._write_weights(before), lambda: self._write_weights(after)
+            )
+        except Exception:
+            self._write_weights(before)  # Don't leave a change that can't be undone.
+            raise
+
+    def _write_weights(self, weights: OpenMaya2.MDoubleArray) -> None:
+        OpenMayaAnim2.MFnSkinCluster(self.skin_cluster_m_object).setWeights(
+            self.shape_dag_path,
+            self.components,
+            OpenMaya2.MIntArray(list(range(len(self.influence_names)))),
+            weights,
+            True,
+            False,
         )
-
-    def on_drag(self):
-        increment = self.increment
-
-        if self.modifier == "ctrl":
-            increment *= 0.1
-        elif self.modifier == "shift":
-            increment *= 10
-
-        self._slide_weights()
-        self.slid = True
-
-    def on_release(self):
-        if not self.slid:
-            return
-
-        cmds.setAttr(
-            f"{self.skin_cluster}.normalizeWeights",
-            self.original_normalize_weights,
-        )
-
-        cmds.scriptEditorInfo(suppressWarnings=False)
-        cmds.SelectTool()
-
-    def _get_starting_weights(self):
-        weights, inf_num, soft_selection_weights = (
-            get_skin_weights_from_selected_components(self.skin_cluster_mobject)
-        )
-        self.starting_weights = weights
-        self.number_of_influences = inf_num
-        self.number_of_weights = len(weights)
-
-        if not soft_selection_weights:
-            soft_selection_weights = [1.0] * self.number_of_weights
-        self.soft_selection_weights = soft_selection_weights
-
-        self.influence_indices = OpenMaya2.MIntArray(list(range(inf_num)))
-        self.significant_weights = [x != 0.0 for x in self.starting_weights]
-
-    def _update_weights(self):
-        set_skin_weights_to_selected_components(
-            self.skin_cluster_mobject,
-            self.slid_weights,
-            self.influence_indices,
-        )
-
-    def _slide_weights(self):
-        k = 0
-        for i in range(0, self.number_of_weights, self.number_of_influences):
-            for j in range(self.number_of_influences):
-                idx = i + j
-                if j == self.closest_joint_idx:
-                    new_weight = self.starting_weights[idx] + (
-                        ((1.0 - self.starting_weights[idx]) * self.x)
-                        * self.soft_selection_weights[k]
-                    )
-                    self.slid_weights[idx] = new_weight
-                else:
-                    if not self.significant_weights[idx]:
-                        continue
-                    new_weight = self.starting_weights[idx] - (
-                        (self.starting_weights[idx] * self.x)
-                        * self.soft_selection_weights[k]
-                    )
-                    self.slid_weights[idx] = new_weight
-            k += 1
-
-        self._update_weights()
-        _undo_commit(self._undo_it, self._redo_it)
-
-    def _undo_it(self):
-        set_skin_weights_to_selected_components(
-            self.skin_cluster_mobject,
-            self.starting_weights,
-            self.influence_indices,
-        )
-
-    def _redo_it(self):
-        self._update_weights()
 
 
 class MarkingMenuBase:
@@ -2310,10 +2525,7 @@ class SkinningMarkingMenu(MarkingMenuBase):
         mel.eval("artAttrSkinWeightPaste;")
 
     def slide_vtx_weights_tool(self, *args: Any) -> None:
-        tool = SlideVertexWeightsTool(
-            multiplier=0.01, min_value=0.0, max_value=1.0, increment=0.01
-        )
-        tool.set_tool()
+        SlideVertexWeightsTool().activate()
 
     def mirror_weights(self, mirror_inverse: bool, *args: Any) -> None:
         last_ctx = cmds.currentCtx()
